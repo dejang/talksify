@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 use crate::audio_device::HeapCons;
@@ -17,22 +15,20 @@ pub(crate) enum SttCommand {
 pub(crate) struct SttWorker<S: Stt> {
     stt: S,
     rx: Receiver<SttCommand>,
-    shutdown: Arc<AtomicBool>,
     audio: Option<HeapCons<f32>>,
 }
 
 impl<S: Stt> SttWorker<S> {
-    pub(crate) fn new(stt: S, rx: Receiver<SttCommand>, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(stt: S, rx: Receiver<SttCommand>) -> Self {
         Self {
             stt,
             rx,
-            shutdown,
             audio: None,
         }
     }
 
     pub(crate) fn run(mut self) {
-        while !self.shutdown.load(Ordering::Relaxed) {
+        loop {
             // While recording, wake every 10 ms to pick up new audio; otherwise wait for a command.
             let command = if self.audio.is_some() {
                 self.rx.recv_timeout(std::time::Duration::from_millis(10))
@@ -67,8 +63,8 @@ impl<S: Stt> SttWorker<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -98,7 +94,6 @@ mod tests {
             flushes: Arc::clone(&flushes),
         };
         let (tx, rx) = channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
         let samples = [0.25f32, -0.5, 0.75];
         let (mut audio_tx, audio_rx) = rtrb::RingBuffer::new(8);
         for sample in samples {
@@ -111,7 +106,7 @@ mod tests {
         tx.send(SttCommand::Flush(done_tx)).unwrap();
         tx.send(SttCommand::Shutdown).unwrap();
 
-        SttWorker::new(stt, rx, shutdown).run();
+        SttWorker::new(stt, rx).run();
 
         assert!(done_rx.try_recv().is_ok());
         assert_eq!(*pushed.lock().unwrap(), samples);

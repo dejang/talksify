@@ -120,8 +120,10 @@ mod tests {
         }
         drop(tx);
 
-        write_wav(invalid_wav, format, rx);
+        write_wav(invalid_wav.clone(), format, rx);
 
+        assert!(!invalid_wav.exists());
+        assert!(blocker.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

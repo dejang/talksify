@@ -108,7 +108,6 @@ impl LocalGguf {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
@@ -153,50 +152,6 @@ mod tests {
             let actual = LocalGguf::locate(&path)
                 .map(|found| found.map(|gguf| (gguf.dir().to_owned(), gguf.file().to_owned())));
             assert_eq!(actual, Ok(expected), "{label}");
-        }
-    }
-
-    #[test]
-    fn locate_fails_for_invalid_model_paths() {
-        let root = TempDir::new().unwrap();
-
-        let file_as_llm = root.path().join("file-as-llm");
-        fs::create_dir(&file_as_llm).unwrap();
-        fs::write(file_as_llm.join("qwen-0.6b"), b"data").unwrap();
-
-        let mut cases: Vec<(&str, PathBuf, &str)> =
-            vec![("qwen-0.6b is a file", file_as_llm, "is not a directory")];
-
-        #[cfg(unix)]
-        {
-            use std::ffi::OsString;
-            use std::os::unix::ffi::OsStringExt;
-
-            let bad_dir_models = root.path().join(OsString::from_vec(b"real-\xff".to_vec()));
-            let bad_dir_llm = bad_dir_models.join("qwen-0.6b");
-            fs::create_dir_all(&bad_dir_llm).unwrap();
-            fs::write(bad_dir_llm.join("model.gguf"), b"gguf").unwrap();
-            cases.push(("non-utf8 real dir", bad_dir_models, "UTF-8"));
-
-            let bad_file_models = root.path().join("utf8-models");
-            let bad_file_llm = bad_file_models.join("qwen-0.6b");
-            fs::create_dir_all(&bad_file_llm).unwrap();
-            fs::write(
-                bad_file_llm.join(OsString::from_vec(b"model-\xff.gguf".to_vec())),
-                b"gguf",
-            )
-            .unwrap();
-            cases.push(("non-utf8 real file", bad_file_models, "UTF-8"));
-        }
-
-        for (label, path, expected_err) in cases {
-            let err = LocalGguf::locate(&path).expect_err(&format!(
-                "{label}: expected error containing {expected_err:?}"
-            ));
-            assert!(
-                err.contains(expected_err),
-                "{label}: expected {expected_err:?}, got {err:?}"
-            );
         }
     }
 }

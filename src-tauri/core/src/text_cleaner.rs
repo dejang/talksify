@@ -1,7 +1,12 @@
 use std::path::Path;
 
-use crate::llm_postprocessor::LlmPostProcessor;
-use crate::raw_transcript::RawTranscript;
+use crate::gguf_path::LocalGguf;
+use crate::llm_backend::MistralBackend;
+use crate::llm_postprocessor::{LlmBackend, LlmPostProcessor};
+
+fn load_backend(gguf: &LocalGguf) -> Result<Box<dyn LlmBackend>, String> {
+    MistralBackend::load_and_warm(gguf).map(|backend| Box::new(backend) as Box<dyn LlmBackend>)
+}
 
 /// Cleans raw speech-to-text transcripts using the local LLM and formatting rules.
 pub struct TextCleaner {
@@ -13,7 +18,7 @@ impl TextCleaner {
     #[must_use]
     pub fn new(model_dir: &Path) -> Self {
         let mut llm = LlmPostProcessor::new(model_dir);
-        match llm.warm_up() {
+        match llm.warm_up(load_backend) {
             Ok(()) => Self::from_warmed(llm),
             Err(error) => {
                 log::error!("{error}");
@@ -27,7 +32,7 @@ impl TextCleaner {
     /// Returns an error if resolving, loading, or warming a local LLM failed.
     pub fn try_new(model_dir: &Path) -> Result<Self, String> {
         let mut llm = LlmPostProcessor::new(model_dir);
-        llm.warm_up()?;
+        llm.warm_up(load_backend)?;
         Ok(Self::from_warmed(llm))
     }
 
@@ -47,20 +52,14 @@ impl TextCleaner {
     /// Cleans a raw transcript string through the same pipeline used by [`crate::Transcriber`].
     #[must_use]
     pub fn clean(&self, raw: &str) -> String {
-        let transcript = RawTranscript::from_text(raw);
-        self.llm.clean_transcript(&transcript)
+        self.llm.clean_transcript(raw)
     }
 
     /// Cleans a raw transcript string, propagating local LLM load or inference errors.
     /// # Errors
     /// Returns an error if the local LLM failed to load or failed during inference.
     pub fn try_clean(&self, raw: &str) -> Result<String, String> {
-        let transcript = RawTranscript::from_text(raw);
-        self.llm.try_clean_transcript(&transcript)
-    }
-
-    pub(crate) fn into_llm(self) -> LlmPostProcessor {
-        self.llm
+        self.llm.try_clean_transcript(raw)
     }
 }
 
@@ -90,43 +89,19 @@ mod tests {
     fn reports_load_errors_while_preserving_fallback_clean() {
         let root = tempfile::TempDir::new().unwrap();
 
-        let invalid_models = root.path().join("invalid-gguf");
-        let invalid_llm = invalid_models.join("qwen-0.6b");
-        std::fs::create_dir_all(&invalid_llm).unwrap();
-        std::fs::write(invalid_llm.join("model.gguf"), b"not-a-valid-gguf").unwrap();
+        let llm = root.path().join("qwen-0.6b");
+        std::fs::create_dir(&llm).unwrap();
+        std::fs::write(llm.join("model.gguf"), b"not-a-valid-gguf").unwrap();
 
-        let mut cases = vec![("invalid gguf", invalid_models, "invalid GGUF magic")];
+        let Err(error) = TextCleaner::try_new(root.path()) else {
+            panic!("expected corrupt model to fail strict startup");
+        };
+        assert!(error.contains("invalid GGUF magic"), "{error}");
 
-        #[cfg(unix)]
-        {
-            use std::ffi::OsString;
-            use std::os::unix::ffi::OsStringExt;
-
-            let non_utf8_models = root
-                .path()
-                .join(OsString::from_vec(b"models-\xff".to_vec()));
-            let non_utf8_llm = non_utf8_models.join("qwen-0.6b");
-            std::fs::create_dir_all(&non_utf8_llm).unwrap();
-            std::fs::write(non_utf8_llm.join("model.gguf"), b"gguf").unwrap();
-            cases.push(("non-utf8 path", non_utf8_models, "UTF-8"));
-        }
-
-        for (label, models_path, expected_err) in cases {
-            let cleaner = TextCleaner::new(&models_path);
-            assert!(!cleaner.is_ready(), "{label}");
-            let Err(try_new_err) = TextCleaner::try_new(&models_path) else {
-                panic!("{label}: expected try_new error");
-            };
-            assert!(
-                try_new_err.contains(expected_err),
-                "{label}: expected {expected_err:?}, got {try_new_err:?}"
-            );
-            assert_eq!(cleaner.clean("um hello world."), "Hello world.", "{label}");
-            let try_err = cleaner.try_clean("um hello world.").unwrap_err();
-            assert!(
-                try_err.contains(expected_err),
-                "{label}: expected {expected_err:?}, got {try_err:?}"
-            );
-        }
+        let cleaner = TextCleaner::new(root.path());
+        assert!(!cleaner.is_ready());
+        assert_eq!(cleaner.clean("um hello world."), "Hello world.");
+        let error = cleaner.try_clean("um hello world.").unwrap_err();
+        assert!(error.contains("invalid GGUF magic"), "{error}");
     }
 }

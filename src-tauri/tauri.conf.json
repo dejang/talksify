@@ -10,22 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "title": "Talksify",
-        "width": 240,
-        "height": 48,
-        "visible": true,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "decorations": false,
-        "skipTaskbar": true,
-        "focus": false,
-        "resizable": false,
-        "center": true,
-        "y": 900
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

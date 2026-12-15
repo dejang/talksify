@@ -6,6 +6,7 @@ mod file_source;
 mod harness;
 mod replay;
 mod report;
+mod sample;
 mod score;
 
 use std::process::ExitCode;

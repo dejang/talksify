@@ -117,21 +117,10 @@ impl PlaybackState {
             match self.outcome() {
                 PlaybackOutcome::Finished(duration_secs) => return Ok(duration_secs),
                 PlaybackOutcome::Failed(error) => {
-                    if transcriber.is_transcribing() {
-                        let _ = transcriber.stop_transcribing();
-                    }
+                    let _ = transcriber.stop_transcribing();
                     return Err(error);
                 }
                 PlaybackOutcome::Pending => {
-                    if !transcriber.is_transcribing() {
-                        return match self.outcome() {
-                            PlaybackOutcome::Finished(duration_secs) => Ok(duration_secs),
-                            PlaybackOutcome::Failed(error) => Err(error),
-                            PlaybackOutcome::Pending => {
-                                Err("audio capture stopped before the end of the file".into())
-                            }
-                        };
-                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -203,11 +192,7 @@ impl AudioSource for FileSource {
                             }
                             std::thread::park_timeout(deadline - now);
                         }
-                        for &sample in block {
-                            if producer.push(sample).is_err() {
-                                dropped += 1;
-                            }
-                        }
+                        dropped += producer.push_partial_slice(block).1.len();
                     }
                     if dropped > 0 {
                         log::warn!("[file-source] dropped {dropped} samples");

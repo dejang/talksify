@@ -13,7 +13,7 @@ use macos::MacosTextInjector as PlatformTextInjector;
 use windows::WindowsTextInjector as PlatformTextInjector;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InjectError {
+pub enum InjectError {
     #[cfg(target_os = "macos")]
     #[error("accessibility permission denied: {0}")]
     PermissionDenied(String),
@@ -29,7 +29,7 @@ pub(crate) trait TextInject: Send + Sync {
     fn request_accessibility(&self) -> bool;
 }
 
-pub(crate) struct TextInjector {
+pub struct TextInjector {
     inner: PlatformTextInjector,
 }
 
