@@ -246,6 +246,14 @@ jobs:
             codesign --verify --verbose=2 "${DMG_PATH}"
           fi
 
+          APP_PATH="${TAR_PATH%.tar.gz}"
+          if ! codesign --display --entitlements - --xml "${APP_PATH}" |
+            plutil -convert json -o - -- - |
+            jq -e '."com.apple.security.cs.allow-jit" == true' >/dev/null; then
+            echo "::error::Signed app is missing the JIT entitlement required by the assistant's V8 engine."
+            exit 1
+          fi
+
           UPDATER_ARCHIVE="Talksify_${VERSION}_aarch64.app.tar.gz"
           cp "${DMG_PATH}" "release-assets/Talksify.dmg"
           cp "${DMG_PATH}" "release-assets/Talksify_${VERSION}_aarch64.dmg"
