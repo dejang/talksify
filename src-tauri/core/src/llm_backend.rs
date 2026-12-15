@@ -1,60 +1,26 @@
 use std::sync::Arc;
 
 use mistralrs::blocking::BlockingModel;
-use mistralrs::{Choice, GgufModelBuilder, RequestBuilder, TextMessageRole, TextMessages};
+use mistralrs::{
+    Choice, GgufModelBuilder, PrefixCacheCapacity, RequestBuilder, TextMessageRole, TextMessages,
+};
 
 use crate::gguf_path::LocalGguf;
+use crate::llm_postprocessor::{Completion, LlmBackend};
 
-/// A normalized completion returned by an LLM chat backend.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Completion {
-    pub(crate) text: String,
-    pub(crate) finish_reason: String,
-}
-
-impl Completion {
-    /// Extracts completion text and finish reason from the first chat response choice.
-    pub(crate) fn from_choice(choice: Option<Choice>) -> Result<Self, String> {
-        let (raw_text, finish_reason) = choice
-            .and_then(|choice| Some((choice.message.content?, choice.finish_reason)))
-            .ok_or_else(|| "LLM inference returned no completion content".to_string())?;
-        let text = raw_text
-            .trim()
-            .lines()
-            .map(str::trim_end)
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(Self {
-            text,
-            finish_reason,
-        })
-    }
-
-    /// Rejects truncated or abnormal completion reasons for strict evaluation callers.
-    pub(crate) fn validate_strict(&self) -> Result<(), String> {
-        match self.finish_reason.as_str() {
-            "stop" => Ok(()),
-            "length" => Err("LLM inference truncated at length limit".to_string()),
-            other => Err(format!(
-                "LLM inference ended with unexpected finish_reason {other:?}"
-            )),
+/// Extracts normalized completion text and finish reason from the first chat response choice.
+pub(crate) fn extract_choice(choice: Option<Choice>) -> Result<(String, String), String> {
+    let (raw_text, finish_reason) = choice
+        .and_then(|choice| Some((choice.message.content?, choice.finish_reason)))
+        .ok_or_else(|| "LLM inference returned no completion content".to_string())?;
+    let mut text = String::with_capacity(raw_text.len());
+    for (i, line) in raw_text.trim().lines().enumerate() {
+        if i > 0 {
+            text.push('\n');
         }
+        text.push_str(line.trim_end());
     }
-
-    /// Strips outer `<transcript>` / `</transcript>` framing tags and surrounding whitespace.
-    pub(crate) fn stripped_text(&self) -> &str {
-        let result = self.text.trim();
-        let result = result.strip_prefix("<transcript>").unwrap_or(result).trim();
-        result
-            .strip_suffix("</transcript>")
-            .unwrap_or(result)
-            .trim()
-    }
-}
-
-/// Chat completion engine backing [`crate::llm_postprocessor::LlmPostProcessor`].
-pub(crate) trait LlmBackend: Send + Sync {
-    fn complete(&self, transcript: &str, prompt: &str) -> Result<Completion, String>;
+    Ok((text, finish_reason))
 }
 
 /// Local GGUF chat model executed through `mistralrs`.
@@ -74,7 +40,7 @@ impl MistralBackend {
         let builder = GgufModelBuilder::new(gguf.dir().to_owned(), vec![gguf.file().to_owned()])
             .without_paged_attn()
             .with_max_num_seqs(1)
-            .with_prefix_cache_n(None);
+            .with_prefix_cache_n(PrefixCacheCapacity::DISABLED);
 
         let model = rt
             .block_on(builder.build())
@@ -119,7 +85,8 @@ impl LlmBackend for MistralBackend {
             .model
             .send_chat_request(request)
             .map_err(|e| format!("LLM inference failed: {e}"))?;
-        Completion::from_choice(response.choices.into_iter().next())
+        let (text, finish_reason) = extract_choice(response.choices.into_iter().next())?;
+        Ok(Completion::new(text, finish_reason))
     }
 }
 
@@ -128,32 +95,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completion_parsing_strict_validation_and_tag_stripping() {
+    fn choice_extraction_normalizes_text_and_rejects_empty_responses() {
         type ChoiceCase = (
             Option<(Option<&'static str>, &'static str)>,
             Result<(&'static str, &'static str), &'static str>,
-            Option<Result<(), &'static str>>,
         );
         let choice_cases: &[ChoiceCase] = &[
-            (None, Err("no completion content"), None),
-            (Some((None, "stop")), Err("no completion content"), None),
+            (None, Err("no completion content")),
+            (Some((None, "stop")), Err("no completion content")),
             (
                 Some((Some("  hello  \nworld  "), "stop")),
                 Ok(("hello\nworld", "stop")),
-                Some(Ok(())),
             ),
             (
                 Some((Some("Elementarsch"), "length")),
                 Ok(("Elementarsch", "length")),
-                Some(Err("length")),
             ),
-            (
-                Some((Some("Partial"), "error")),
-                Ok(("Partial", "error")),
-                Some(Err("finish_reason")),
-            ),
+            (Some((Some("Partial"), "error")), Ok(("Partial", "error"))),
         ];
-        for (input, expected_parse, expected_strict) in choice_cases {
+        for (input, expected_parse) in choice_cases {
             let choice = input.map(|(content, reason)| Choice {
                 finish_reason: reason.into(),
                 stop_sequence: None,
@@ -163,49 +123,20 @@ mod tests {
                     role: "assistant".into(),
                     tool_calls: None,
                     reasoning_content: None,
+                    audio: None,
                 },
                 logprobs: None,
             });
-            match (Completion::from_choice(choice), expected_parse) {
-                (Ok(completion), Ok((text, reason))) => {
-                    assert_eq!(completion.text, *text);
-                    assert_eq!(completion.finish_reason, *reason);
-                    match (completion.validate_strict(), expected_strict.unwrap()) {
-                        (Ok(()), Ok(())) => {}
-                        (Err(err), Err(substr)) => {
-                            assert!(err.contains(substr), "expected {substr:?}, got {err:?}");
-                        }
-                        (got, want) => {
-                            panic!("validate_strict mismatch: got {got:?}, want {want:?}")
-                        }
-                    }
+            match (extract_choice(choice), expected_parse) {
+                (Ok((text, reason)), Ok((exp_text, exp_reason))) => {
+                    assert_eq!(text, *exp_text);
+                    assert_eq!(reason, *exp_reason);
                 }
                 (Err(err), Err(substr)) => {
                     assert!(err.contains(substr), "expected {substr:?}, got {err:?}");
                 }
-                (got, want) => panic!("from_choice mismatch: got {got:?}, want {want:?}"),
+                (got, want) => panic!("extract_choice mismatch: got {got:?}, want {want:?}"),
             }
-        }
-
-        for (raw, expected) in [
-            ("Clean text.", "Clean text."),
-            (
-                " \n<transcript>\nClean text.\n</transcript>\n ",
-                "Clean text.",
-            ),
-            ("<transcript>Clean text.", "Clean text."),
-            ("Clean text.</transcript>", "Clean text."),
-            (
-                "Keep <transcript>literal</transcript> text.",
-                "Keep <transcript>literal</transcript> text.",
-            ),
-            ("<transcript>\n \n</transcript>", ""),
-        ] {
-            let completion = Completion {
-                text: raw.into(),
-                finish_reason: "stop".into(),
-            };
-            assert_eq!(completion.stripped_text(), expected, "{raw:?}");
         }
     }
 }

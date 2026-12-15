@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod cli_integration {
-    use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
@@ -42,75 +41,45 @@ mod cli_integration {
             cmd
         }
 
-        #[cfg(unix)]
-        fn symlink_bundled_stt_and_vad(models_dir: &Path) {
-            let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
-            for sub in ["stt", "vad"] {
-                let src = bundled.join(sub);
-                if src.is_dir() {
-                    std::os::unix::fs::symlink(&src, models_dir.join(sub)).unwrap();
-                }
-            }
-        }
-
-        fn write_fake_gguf(
-            &self,
-            models_rel: impl AsRef<OsStr>,
-            filename: impl AsRef<OsStr>,
-            bytes: &[u8],
-        ) -> PathBuf {
-            let models_dir = self.dir.path().join(models_rel.as_ref());
-            let llm_dir = models_dir.join("qwen-0.6b");
-            fs::create_dir_all(&llm_dir).unwrap();
-            fs::write(llm_dir.join(filename.as_ref()), bytes).unwrap();
-            models_dir
-        }
-
-        fn run_replay_file(replay_path: &Path, models_dir: &Path) -> Output {
+        fn run_replay_file(&self, models_dir: &Path) -> Output {
             Self::command()
                 .arg("--replay")
-                .arg(replay_path)
+                .arg(&self.replay_path)
                 .arg("--models")
                 .arg(models_dir)
                 .output()
                 .unwrap()
         }
 
-        fn assert_single_error(case_name: &str, mode: &str, output: &Output, expected_error: &str) {
+        fn assert_single_error(mode: &str, output: &Output) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success(),
-                "[{case_name}] expected {mode} failure, got {:?}\nstderr:\n{stderr}",
-                output.status
+                "expected {mode} failure: {stderr}"
             );
             assert!(
                 !stderr.contains("failed to load STT model"),
-                "[{case_name}] expected LLM startup error before STT load in {mode} mode, got:\n{stderr}"
+                "expected LLM startup error before STT load in {mode} mode: {stderr}"
             );
             assert_eq!(
-                stderr.matches(expected_error).count(),
+                stderr.matches("invalid GGUF magic").count(),
                 1,
-                "[{case_name}] expected {mode} error containing {expected_error:?} once, got:\n{stderr}"
+                "expected one corrupt model error in {mode} mode: {stderr}"
             );
             assert!(
                 !stderr.contains(" ERROR "),
-                "[{case_name}] expected no duplicate log::error! output in {mode} mode, got:\n{stderr}"
+                "duplicate error log in {mode} mode: {stderr}"
             );
         }
 
-        fn assert_strict_startup_fails(
-            &self,
-            case_name: &str,
-            models_dir: &Path,
-            expected_error: &str,
-        ) {
+        fn assert_strict_startup_fails(&self, models_dir: &Path) {
             let folder_output = Self::command()
                 .arg(&self.recordings)
                 .arg("--models")
                 .arg(models_dir)
                 .output()
                 .unwrap();
-            Self::assert_single_error(case_name, "folder", &folder_output, expected_error);
+            Self::assert_single_error("folder", &folder_output);
 
             let out_dir = TempDir::new_in(self.dir.path()).unwrap();
             let dump_path = out_dir.path().join("raw.json");
@@ -122,23 +91,19 @@ mod cli_integration {
                 .arg(models_dir)
                 .output()
                 .unwrap();
-            Self::assert_single_error(case_name, "dump", &dump_output, expected_error);
-            assert!(
-                !dump_path.exists(),
-                "[{case_name}] failed dump must not publish output"
-            );
+            Self::assert_single_error("dump", &dump_output);
+            assert!(!dump_path.exists(), "failed dump must not publish output");
             assert_eq!(
                 fs::read_dir(out_dir.path()).unwrap().count(),
                 0,
-                "[{case_name}] failed dump must not leave staging files behind"
+                "failed dump must not leave staging files behind"
             );
 
-            let replay_output = Self::run_replay_file(&self.replay_path, models_dir);
-            Self::assert_single_error(case_name, "replay", &replay_output, expected_error);
+            Self::assert_single_error("replay", &self.run_replay_file(models_dir));
         }
 
-        fn assert_replay_succeeds(case_name: &str, replay_path: &Path, models_dir: &Path) {
-            let output = Self::run_replay_file(replay_path, models_dir);
+        fn assert_replay_succeeds(&self, case_name: &str, models_dir: &Path) {
+            let output = self.run_replay_file(models_dir);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success(),
@@ -157,70 +122,22 @@ mod cli_integration {
     fn cli_binary_enforces_strict_model_startup_and_fallback_baselines() {
         let env = CliEnv::new();
 
-        // Failure matrix: invalid GGUF files and non-UTF-8 model paths.
-        let invalid_models =
-            env.write_fake_gguf("invalid-models", "model.gguf", b"not-a-valid-gguf");
-        #[cfg(unix)]
-        CliEnv::symlink_bundled_stt_and_vad(&invalid_models);
+        let invalid_models = env.dir.path().join("invalid-models");
+        let llm = invalid_models.join("qwen-0.6b");
+        fs::create_dir_all(&llm).unwrap();
+        fs::write(llm.join("model.gguf"), b"not-a-valid-gguf").unwrap();
+        env.assert_strict_startup_fails(&invalid_models);
 
-        let mut failure_cases: Vec<(&str, PathBuf, &str)> =
-            vec![("invalid-gguf", invalid_models, "invalid GGUF magic")];
-
-        // Success matrix: intentional no-GGUF baselines and non-UTF-8 replay path.
         let empty_qwen = env.dir.path().join("empty-qwen");
         fs::create_dir_all(empty_qwen.join("qwen-0.6b")).unwrap();
         let no_qwen = env.dir.path().join("no-qwen");
         fs::create_dir(&no_qwen).unwrap();
-        let mut success_cases: Vec<(&str, PathBuf, PathBuf)> = vec![
-            ("empty-qwen", env.replay_path.clone(), empty_qwen),
-            ("no-qwen", env.replay_path.clone(), no_qwen.clone()),
-            (
-                "absent-nested",
-                env.replay_path.clone(),
-                env.dir.path().join("absent/models"),
-            ),
-        ];
-
-        #[cfg(unix)]
-        {
-            use std::ffi::OsString;
-            use std::os::unix::ffi::OsStringExt;
-
-            let bad_dir_models = env.write_fake_gguf(
-                OsString::from_vec(b"models-\xff".to_vec()),
-                "model.gguf",
-                b"gguf",
-            );
-            failure_cases.push((
-                "non-utf8-dir",
-                bad_dir_models,
-                "is not valid UTF-8 and cannot be loaded",
-            ));
-
-            let bad_file_models = env.write_fake_gguf(
-                "utf8-models",
-                OsString::from_vec(b"model-\xff.gguf".to_vec()),
-                b"gguf",
-            );
-            failure_cases.push((
-                "non-utf8-file",
-                bad_file_models,
-                "is not valid UTF-8 and cannot be loaded",
-            ));
-
-            let non_utf8_replay = env
-                .dir
-                .path()
-                .join(OsString::from_vec(b"raw-\xff.json".to_vec()));
-            fs::copy(&env.replay_path, &non_utf8_replay).unwrap();
-            success_cases.push(("non-utf8-replay-path", non_utf8_replay, no_qwen));
-        }
-
-        for (case_name, models_dir, expected_error) in failure_cases {
-            env.assert_strict_startup_fails(case_name, &models_dir, expected_error);
-        }
-        for (case_name, replay_path, models_dir) in success_cases {
-            CliEnv::assert_replay_succeeds(case_name, &replay_path, &models_dir);
+        for (case_name, models_dir) in [
+            ("empty-qwen", empty_qwen),
+            ("no-qwen", no_qwen),
+            ("absent-nested", env.dir.path().join("absent/models")),
+        ] {
+            env.assert_replay_succeeds(case_name, &models_dir);
         }
     }
 

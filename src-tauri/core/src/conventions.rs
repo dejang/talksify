@@ -354,7 +354,6 @@ fn ordinal_or_fraction(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::apply;
-    use crate::text_format::TextFormatter;
 
     #[test]
     fn converts_numbers_percentages_and_respects_boundaries() {
@@ -487,8 +486,11 @@ mod tests {
     #[test]
     fn preserves_punctuation_and_list_order() {
         assert_eq!(apply("“Twelve” files;\nforty-two!"), "“12” files;\n42!");
-        let listed = TextFormatter::new().format_lists("One, we plan. Two, we build.");
-        assert_eq!(apply(&listed), "1. We plan.\n2. We build.");
+        let cleaner = crate::TextCleaner::new(std::path::Path::new("/nonexistent-talksify-models"));
+        assert_eq!(
+            cleaner.clean("One, we plan. Two, we build."),
+            "1. We plan.\n2. We build."
+        );
         assert_eq!(apply(""), "");
     }
 }

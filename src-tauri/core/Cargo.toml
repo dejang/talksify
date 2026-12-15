@@ -18,10 +18,11 @@ sherpa-onnx = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # parakeet_stt.rs and llm_postprocessor.rs use these on every platform. CPU inference is the
 # default; the macOS block below layers the `metal` feature on top.
-mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", branch = "master" }
+# Pinned to the commit before upstream #2582 (3de766de), whose Inkling 2 Metal kernels fail MSL 3.1 validation.
+mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", rev = "21da642fdd2210c30ca4028e1eabdd28e9c602fd" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", branch = "master", features = ["metal"] }
+mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", rev = "21da642fdd2210c30ca4028e1eabdd28e9c602fd", features = ["metal"] }
 
 [dev-dependencies]
 tempfile = "3"

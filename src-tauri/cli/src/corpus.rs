@@ -2,13 +2,13 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use talksify_core::{TextCleaner, Transcriber, Transcript};
+use talksify_core::{TextCleaner, Transcriber};
 
 use crate::dump::RecordingName;
 use crate::file_source::{FileSource, PlaybackState};
-use crate::harness::{SampleItem, SampleRunner};
+use crate::sample::{SampleItem, SampleRunner, TranscribedSample};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct WavPair {
@@ -55,14 +55,6 @@ impl RecordingFolder {
             .map(|path| RecordingName::from_path(path))
             .collect()
     }
-}
-
-/// Result of transcribing one paired `.wav`/`.txt` recording.
-pub(crate) struct TranscribedSample {
-    pub(crate) duration_secs: f64,
-    pub(crate) expected: String,
-    pub(crate) transcript: Transcript,
-    pub(crate) wait: Duration,
 }
 
 /// Real-time WAV transcription runner backed by [`Transcriber<FileSource>`].

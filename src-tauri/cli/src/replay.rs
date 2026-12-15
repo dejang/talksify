@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use talksify_core::{TextCleaner, Transcript};
 
-use crate::corpus::TranscribedSample;
 use crate::dump::{RawDump, RawEntry, RecordingName};
-use crate::harness::{Harness, SampleItem, SampleRunner};
+use crate::harness::Harness;
+use crate::sample::{SampleItem, SampleRunner, TranscribedSample};
 
 impl SampleItem for RawEntry {
     fn sample_name(&self) -> Cow<'_, RecordingName> {

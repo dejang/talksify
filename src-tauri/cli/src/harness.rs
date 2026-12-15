@@ -1,22 +1,12 @@
-use std::borrow::Cow;
 use std::path::Path;
 use std::process::ExitCode;
 
 use talksify_core::TextCleaner;
 
-use crate::corpus::{RecordingFolder, TranscribedSample, WavPair, WavRunner};
+use crate::corpus::{RecordingFolder, WavPair, WavRunner};
 use crate::dump::{RawEntry, RecordingName, StagedDump};
 use crate::report::{FileSample, HarnessReport};
-
-/// Corpus item evaluated by [`Harness`] with an unambiguous report/dump name.
-pub(crate) trait SampleItem {
-    fn sample_name(&self) -> Cow<'_, RecordingName>;
-}
-
-/// Evaluates one corpus item (a WAV/TXT pair or dumped raw entry) into a scored sample.
-pub(crate) trait SampleRunner<T> {
-    fn run_sample(&mut self, item: &T) -> Result<TranscribedSample, String>;
-}
+use crate::sample::{SampleItem, SampleRunner, TranscribedSample};
 
 pub(crate) fn run_folder(
     folder: &Path,

@@ -51,9 +51,9 @@ fi
 
 # Talksify fine-tuned Qwen3.5-0.8B GGUF (Epoch 2 (best_adapter), Q6_K, ~601 MB, text only, 25 European languages).
 # Verify by SHA-256 because Epoch 1 and Epoch 2 Q6_K have the exact same byte size.
-LLM_URL="https://huggingface.co/garret2k2/talksify-qwen35-0.8b-gguf/resolve/main/talksify-qwen35-0.8b-epoch2-Q6_K.gguf"
+LLM_URL="https://huggingface.co/garret2k2/talksify-qwen35-0.8b-gguf/resolve/main/talksify-qwen35-0.8b-Q6_K.gguf"
 LLM_FILE="$MODELS_DIR/qwen-0.6b/model.gguf"
-LLM_SHA256="6b6beff4b254565030aeddb525ce61a3999887838e671d1fa0b6d8ebef5094ae"
+LLM_SHA256="df21112849d9651b7b8bf9fc9d3c4fdd2e5bdf3b8bc09b1cd2ae312cb0e78d9b"
 LLM_CURRENT_SHA256=""
 if [ -f "$LLM_FILE" ]; then
   LLM_CURRENT_SHA256="$(sha256_file "$LLM_FILE")"

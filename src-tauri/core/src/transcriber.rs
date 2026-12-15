@@ -4,11 +4,10 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 
-use crate::audio_device::{
-    AudioDevice, AudioProcessor, HeapProd, InputFormat, LevelMeter, ring_buffer,
-};
+use rtrb::{Producer, RingBuffer};
+
+use crate::audio_device::{AudioDevice, AudioProcessor, InputFormat, LevelMeter};
 use crate::audio_source::AudioSource;
-use crate::llm_postprocessor::LlmPostProcessor;
 use crate::parakeet_stt::ParakeetStt;
 use crate::raw_transcript::{RawTranscript, Transcript};
 use crate::recording;
@@ -29,7 +28,7 @@ pub enum TranscriberError {
 }
 
 struct WavRecording {
-    tx: HeapProd<f32>,
+    tx: Producer<f32>,
     writer: JoinHandle<()>,
     dropped: usize,
 }
@@ -37,7 +36,7 @@ struct WavRecording {
 impl WavRecording {
     fn start(path: PathBuf, fmt: InputFormat) -> Option<Self> {
         let cap = fmt.sample_rate as usize * usize::from(fmt.channels) * 10;
-        let (tx, rx) = ring_buffer(cap);
+        let (tx, rx) = RingBuffer::new(cap);
         Builder::new()
             .name("audio-writer".into())
             .spawn(move || recording::write_wav(path, fmt, rx))
@@ -51,7 +50,7 @@ impl WavRecording {
     }
 
     fn write(&mut self, audio: &[f32]) {
-        self.dropped += self.tx.push_slice(audio);
+        self.dropped += self.tx.push_partial_slice(audio).1.len();
     }
 
     fn finish(self) {
@@ -69,7 +68,7 @@ pub struct Transcriber<A: AudioSource = AudioDevice> {
     stt_handle: Option<JoinHandle<()>>,
     stt_tx: std::sync::mpsc::Sender<SttCommand>,
     raw_transcript: Arc<Mutex<RawTranscript>>,
-    llm: LlmPostProcessor,
+    cleaner: TextCleaner,
     make_source: Arc<dyn Fn() -> A + Send + Sync>,
     stt_rate: u32,
     level_meter: LevelMeter,
@@ -117,7 +116,6 @@ impl<A: AudioSource + 'static> Transcriber<A> {
     ) -> Result<Self, TranscriberError> {
         let mut stt = ParakeetStt::new(model_dir)
             .ok_or_else(|| TranscriberError::Init("failed to load STT model".into()))?;
-        let llm = cleaner.into_llm();
         let stt_rate = stt.sample_rate();
         let raw_transcript = Arc::new(Mutex::new(RawTranscript::default()));
 
@@ -131,8 +129,7 @@ impl<A: AudioSource + 'static> Transcriber<A> {
         }));
 
         let (stt_tx, stt_rx) = channel::<SttCommand>();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker = SttWorker::new(stt, stt_rx, Arc::clone(&shutdown));
+        let worker = SttWorker::new(stt, stt_rx);
 
         let stt_handle = Builder::new()
             .name("stt-warm".into())
@@ -145,7 +142,7 @@ impl<A: AudioSource + 'static> Transcriber<A> {
             stt_handle: Some(stt_handle),
             stt_tx,
             raw_transcript,
-            llm,
+            cleaner,
             make_source: Arc::new(make_source),
             stt_rate,
             level_meter: LevelMeter::new(stt_rate as usize / 20, -55.0, 45.0),
@@ -164,13 +161,7 @@ impl<A: AudioSource + 'static> Transcriber<A> {
         }
 
         log::info!("[transcriber] starting");
-        // 10 s of audio, so the STT thread can fall behind during a long transcription.
-        let (mut audio_tx, audio_rx) = ring_buffer(self.stt_rate as usize * 10);
-        self.stt_tx
-            .send(SttCommand::Audio(audio_rx))
-            .map_err(|e| TranscriberError::Init(format!("stt send: {e}")))?;
-        self.is_recording.store(true, Ordering::Relaxed);
-
+        let (ready, startup) = channel();
         let is_recording = Arc::clone(&self.is_recording);
         let make_source = Arc::clone(&self.make_source);
         let stt_rate = self.stt_rate;
@@ -181,77 +172,64 @@ impl<A: AudioSource + 'static> Transcriber<A> {
             .name("audio-consumer".into())
             .spawn(move || {
                 let mut device = make_source();
-                let Ok(mut consumer) = device.start_capture() else {
-                    log::error!("failed to start audio capture");
-                    is_recording.store(false, Ordering::Relaxed);
-                    return;
+                let mut consumer = match device.start_capture() {
+                    Ok(consumer) => consumer,
+                    Err(error) => {
+                        let _ = ready.send(Err(TranscriberError::Init(error.to_string())));
+                        return;
+                    }
                 };
-                let mut buf = vec![0f32; 480];
+                let mut buf = [0f32; 480];
                 let format = device.input_format();
                 let Some((format, mut processor)) =
                     format.and_then(|f| Some((f, AudioProcessor::new(f, stt_rate, buf.len())?)))
                 else {
-                    log::error!("cannot process {format:?} into {stt_rate} Hz mono");
-                    is_recording.store(false, Ordering::Relaxed);
                     let _ = device.stop_capture();
+                    let _ = ready.send(Err(TranscriberError::Init(format!(
+                        "cannot process {format:?} into {stt_rate} Hz mono"
+                    ))));
                     return;
                 };
+                let (mut audio_tx, audio_rx) = RingBuffer::new(stt_rate as usize * 10);
+                is_recording.store(true, Ordering::Relaxed);
+                let _ = ready.send(Ok(audio_rx));
                 let mut rec = save_audio_to.and_then(|path| WavRecording::start(path, format));
 
                 let mut total_samples: u64 = 0;
                 let mut dropped = 0;
                 let mut last_log = std::time::Instant::now();
 
-                while is_recording.load(Ordering::Relaxed) {
-                    match consumer.pop() {
-                        Ok(sample) => {
-                            buf[0] = sample;
-                            let mut count = 1;
-                            while count < buf.len() {
-                                match consumer.pop() {
-                                    Ok(s) => {
-                                        buf[count] = s;
-                                        count += 1;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            total_samples += count as u64;
-                            if let Some(recording) = &mut rec {
-                                recording.write(&buf[..count]);
-                            }
-                            let audio = processor.process(&buf[..count]);
-                            if let Some(level) = meter.push(audio) {
-                                on_level(level);
-                            }
-                            if last_log.elapsed().as_secs() >= 2 {
-                                log::info!("[audio] {total_samples} samples captured");
-                                last_log = std::time::Instant::now();
-                            }
-                            dropped += audio_tx.push_slice(audio);
-                            if audio_tx.is_abandoned() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
+                let mut draining = false;
+                loop {
+                    if !draining
+                        && (!is_recording.load(Ordering::Relaxed) || audio_tx.is_abandoned())
+                    {
+                        let _ = device.stop_capture();
+                        draining = true;
                     }
+                    let (samples, _) = consumer.pop_partial_slice(&mut buf);
+                    if samples.is_empty() {
+                        if draining {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                    total_samples += samples.len() as u64;
+                    if let Some(recording) = &mut rec {
+                        recording.write(samples);
+                    }
+                    let audio = processor.process(samples);
+                    if !draining && let Some(level) = meter.push(audio) {
+                        on_level(level);
+                    }
+                    if last_log.elapsed().as_secs() >= 2 {
+                        log::info!("[audio] {total_samples} samples captured");
+                        last_log = std::time::Instant::now();
+                    }
+                    dropped += audio_tx.push_partial_slice(audio).1.len();
                 }
-
-                // Drain remaining samples from ring buffer
-                let mut remaining = Vec::new();
-                while let Ok(sample) = consumer.pop() {
-                    remaining.push(sample);
-                }
-                log::info!("[audio] draining {} remaining samples", remaining.len());
-                if let Some(recording) = &mut rec {
-                    recording.write(&remaining);
-                }
-                for block in remaining.chunks(buf.len()) {
-                    dropped += audio_tx.push_slice(processor.process(block));
-                }
-                dropped += audio_tx.push_slice(processor.finish());
+                dropped += audio_tx.push_partial_slice(processor.finish()).1.len();
                 if let Some(recording) = rec {
                     recording.finish();
                 }
@@ -259,12 +237,23 @@ impl<A: AudioSource + 'static> Transcriber<A> {
                     log::warn!("[audio] STT fell behind, dropped {dropped} samples");
                 }
                 log::info!("[audio] stopped, {total_samples} total samples");
-                let _ = device.stop_capture();
             })
             .map_err(|e| TranscriberError::Init(format!("audio thread: {e}")))?;
 
+        let started = startup
+            .recv()
+            .map_err(|e| TranscriberError::Init(format!("audio thread: {e}")))?
+            .and_then(|audio| {
+                self.stt_tx
+                    .send(SttCommand::Audio(audio))
+                    .map_err(|e| TranscriberError::Init(format!("stt send: {e}")))
+            });
+        if let Err(error) = started {
+            self.is_recording.store(false, Ordering::Relaxed);
+            let _ = handle.join();
+            return Err(error);
+        }
         self.audio_handle = Some(handle);
-        log::info!("[transcriber] audio thread spawned");
         Ok(())
     }
 
@@ -287,31 +276,21 @@ impl<A: AudioSource + 'static> Transcriber<A> {
             .map_err(|e| TranscriberError::Stop(format!("stt send: {e}")))?;
         let _ = done_rx.recv();
 
-        let raw = {
-            let mut transcript = self
-                .raw_transcript
-                .lock()
-                .map_err(|e| TranscriberError::Stop(format!("lock: {e}")))?;
-            let cloned = transcript.clone();
-            transcript.clear();
-            cloned
-        };
-
-        log::info!(
-            "[transcriber] raw transcript ({} sentences): {:?}",
-            raw.sentences.len(),
-            raw.sentences
-        );
+        let raw_text = self
+            .raw_transcript
+            .lock()
+            .map_err(|e| TranscriberError::Stop(format!("lock: {e}")))?
+            .take_text();
         let cleaned = if strict {
-            self.llm
-                .try_clean_transcript(&raw)
+            self.cleaner
+                .try_clean(&raw_text)
                 .map_err(TranscriberError::Stop)?
         } else {
-            self.llm.clean_transcript(&raw)
+            self.cleaner.clean(&raw_text)
         };
         log::info!("[transcriber] cleaned: {cleaned:?}");
         Ok(Transcript {
-            raw: raw.to_joined_string(),
+            raw: raw_text,
             cleaned,
         })
     }
@@ -350,37 +329,38 @@ impl<A: AudioSource> Drop for Transcriber<A> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use cpal::Sample;
 
     use super::*;
     use crate::parakeet_stt::tests::{say, synthesize_in};
     use crate::{AudioError, HeapCons};
 
-    #[derive(Clone)]
+    #[derive(Default)]
     struct TestSource {
         samples: Arc<[f32]>,
-        format: InputFormat,
-        started: Arc<AtomicBool>,
+        format: Option<InputFormat>,
+        producer: Option<Producer<f32>>,
     }
 
     impl AudioSource for TestSource {
         fn start_capture(&mut self) -> Result<HeapCons<f32>, AudioError> {
-            let (mut producer, consumer) = rtrb::RingBuffer::new(self.samples.len());
-            for &sample in self.samples.iter() {
-                producer.push(sample).unwrap();
-            }
-            self.started.store(true, Ordering::Release);
+            self.format.ok_or(AudioError::DeviceUnavailable)?;
+            let (mut producer, consumer) = RingBuffer::new(self.samples.len());
+            let head = &self.samples[..self.samples.len() / 2];
+            producer.push_entire_slice(head).unwrap();
+            self.producer = Some(producer);
             Ok(consumer)
         }
 
         fn stop_capture(&mut self) -> Result<(), AudioError> {
+            let tail = &self.samples[self.samples.len() / 2..];
+            let mut producer = self.producer.take().unwrap();
+            producer.push_entire_slice(tail).unwrap();
             Ok(())
         }
 
         fn input_format(&self) -> Option<InputFormat> {
-            Some(self.format)
+            self.format
         }
     }
 
@@ -392,44 +372,80 @@ mod tests {
     impl TranscriberHarness {
         fn new() -> Self {
             let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
-            let input = Arc::new(Mutex::new(TestSource {
-                samples: Arc::from([]),
-                format: InputFormat {
-                    sample_rate: 16_000,
-                    channels: 1,
-                },
-                started: Arc::new(AtomicBool::new(false)),
-            }));
+            let input = Arc::new(Mutex::new(TestSource::default()));
             let source = Arc::clone(&input);
             let transcriber = Transcriber::new(
                 &models,
-                move || source.lock().unwrap().clone(),
+                move || std::mem::take(&mut *source.lock().unwrap()),
                 Arc::new(|_| {}),
             )
             .unwrap();
             Self { transcriber, input }
         }
 
+        fn prepare(&self, samples: Arc<[f32]>, format: Option<InputFormat>) {
+            let mut input = self.input.lock().unwrap();
+            input.samples = samples;
+            input.format = format;
+        }
+
         fn transcribe(&mut self, samples: impl Into<Arc<[f32]>>, format: InputFormat) -> String {
-            let ready = {
-                let mut source = self.input.lock().unwrap();
-                source.samples = samples.into();
-                source.format = format;
-                source.started.store(false, Ordering::Release);
-                Arc::clone(&source.started)
-            };
+            self.prepare(samples.into(), Some(format));
             assert!(self.transcriber.stop_transcribing().is_err());
             self.transcriber.start_transcribing(None).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready.load(Ordering::Acquire) {
-                assert!(Instant::now() < deadline, "audio source did not start");
-                std::thread::sleep(Duration::from_millis(1));
-            }
             assert!(self.transcriber.is_transcribing());
             assert!(self.transcriber.start_transcribing(None).is_err());
             let text = self.transcriber.stop_transcribing().unwrap();
             assert!(!self.transcriber.is_transcribing());
             text.cleaned.to_lowercase()
+        }
+    }
+
+    #[test]
+    #[ignore = "loads the bundled STT and LLM models"]
+    fn retries_failed_capture_and_saves_native_audio_through_stop() {
+        let mut harness = TranscriberHarness::new();
+        let stereo = InputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let samples: Arc<[f32]> = (-512i16..512).map(f32::from_sample).collect();
+        for invalid in [
+            None,
+            Some(InputFormat {
+                channels: 0,
+                ..stereo
+            }),
+            Some(InputFormat {
+                sample_rate: 99,
+                ..stereo
+            }),
+        ] {
+            harness.prepare(Arc::clone(&samples), invalid);
+            assert!(matches!(
+                harness.transcriber.start_transcribing(None),
+                Err(TranscriberError::Init(_))
+            ));
+            assert!(!harness.transcriber.is_transcribing());
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dictation.wav");
+            harness.prepare(Arc::clone(&samples), Some(stereo));
+            harness
+                .transcriber
+                .start_transcribing(Some(path.clone()))
+                .unwrap();
+            harness.transcriber.stop_transcribing().unwrap();
+            assert!(!harness.transcriber.is_transcribing());
+
+            let mut wav = hound::WavReader::open(path).unwrap();
+            let spec = wav.spec();
+            assert_eq!(spec.channels, stereo.channels);
+            assert_eq!(spec.sample_rate, stereo.sample_rate);
+            assert_eq!(spec.bits_per_sample, 32);
+            assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+            let actual = wav.samples::<f32>().map(Result::unwrap);
+            assert!(actual.eq(samples.iter().copied()));
         }
     }
 
@@ -510,13 +526,11 @@ mod tests {
                 mono.iter()
                     .flat_map(|&s| [s, 0.5 * s].into_iter().take(usize::from(channels))),
             );
-            let out = harness.transcribe(
-                samples.as_slice(),
-                InputFormat {
-                    sample_rate,
-                    channels,
-                },
-            );
+            let format = InputFormat {
+                sample_rate,
+                channels,
+            };
+            let out = harness.transcribe(samples.as_slice(), format);
             assert!(out.contains("build server"), "{data_format}: {out:?}");
         }
     }
@@ -526,6 +540,10 @@ mod tests {
     #[ignore = "loads the bundled STT, VAD and LLM models and uses macOS `say`"]
     fn speech_to_clean_text() {
         let mut harness = TranscriberHarness::new();
+        let format = InputFormat {
+            sample_rate: 16_000,
+            channels: 1,
+        };
         let cases: &[(&str, &[&str], &[&str])] = &[
             (
                 "So the plan is. One, we refactor the parser. Two, we add more tests. \
@@ -563,13 +581,7 @@ mod tests {
         ];
 
         for (speech, must, must_not) in cases {
-            let out = harness.transcribe(
-                synthesize_in(None, speech),
-                InputFormat {
-                    sample_rate: 16_000,
-                    channels: 1,
-                },
-            );
+            let out = harness.transcribe(synthesize_in(None, speech), format);
             for phrase in *must {
                 assert!(
                     out.contains(phrase),
