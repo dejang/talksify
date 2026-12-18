@@ -21,6 +21,11 @@ permissions:
   pages: write
   id-token: write
 
+env:
+  R2_BUCKET: talksify-releases
+  R2_PUBLIC_URL: https://download.iamdeyan.dev
+  R2_S3_ENDPOINT: https://eab0cdace9b4e6f0810da5fc4de500cb.us.r2.cloudflarestorage.com
+
 concurrency:
   group: "release-${{ github.ref }}"
   cancel-in-progress: false
@@ -225,8 +230,9 @@ jobs:
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          REPO: ${{ github.repository }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           mkdir -p release-assets
           DMG_PATH=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/dmg -name "*.dmg" -print -quit)
@@ -254,21 +260,27 @@ jobs:
             exit 1
           fi
 
-          UPDATER_ARCHIVE="Talksify_${VERSION}_aarch64.app.tar.gz"
+          UPDATER_ARCHIVE="Talksify.tar.gz"
           cp "${DMG_PATH}" "release-assets/Talksify.dmg"
-          cp "${DMG_PATH}" "release-assets/Talksify_${VERSION}_aarch64.dmg"
           cp "${TAR_PATH}" "release-assets/${UPDATER_ARCHIVE}"
-          cp "${SIG_PATH}" "release-assets/${UPDATER_ARCHIVE}.sig"
 
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
-          NOTES=""
-          if [ -n "${PREV_TAG}" ]; then
-            NOTES=$(git log --no-merges --pretty=format:"• %s" "${PREV_TAG}..HEAD" | grep -v "^• chore(release):" || true)
+          export TAURI_SIGNING_PRIVATE_KEY=$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY}" | tr -d '[:space:]')
+          pnpm tauri signer sign "release-assets/${UPDATER_ARCHIVE}" \
+            --app-version "${VERSION}"
+          if [ ! -f "release-assets/${UPDATER_ARCHIVE}.sig" ]; then
+            echo "::error::Tauri did not generate the updater signature for ${UPDATER_ARCHIVE}."
+            exit 1
           fi
 
-          SIGNATURE=$(cat "${SIG_PATH}")
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          NOTES=""
+          if [ -n "${PREV_TAG}" ]; then
+            NOTES=$(git log --no-merges --pretty=format:"• %s" "${PREV_TAG}..${TAG}" | grep -v "^• chore(release):" || true)
+          fi
+
+          SIGNATURE=$(cat "release-assets/${UPDATER_ARCHIVE}.sig")
           PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          ARCHIVE_URL="https://github.com/${REPO}/releases/download/${TAG}/${UPDATER_ARCHIVE}"
+          ARCHIVE_URL="${R2_PUBLIC_URL}/${UPDATER_ARCHIVE}"
 
           jq -n \
             --arg version "${VERSION}" \
@@ -290,8 +302,38 @@ jobs:
 
           (
             cd release-assets
-            shasum -a 256 "Talksify.dmg" "Talksify_${VERSION}_aarch64.dmg" "${UPDATER_ARCHIVE}" > SHA256SUMS.txt
+            shasum -a 256 "Talksify.dmg" "${UPDATER_ARCHIVE}" > SHA256SUMS.txt
           )
+
+      - name: Upload large artifacts to Cloudflare R2
+        if: ${{ !inputs.dry_run }}
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ACCESS_KEY_ID}" ] || [ -z "${R2_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::Missing R2_ACCESS_KEY_ID or R2_SECRET_ACCESS_KEY GitHub secret."
+            exit 1
+          fi
+          if ! command -v rclone >/dev/null 2>&1; then
+            brew install rclone
+          fi
+
+          export RCLONE_CONFIG_R2_TYPE=s3
+          export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
+          export RCLONE_CONFIG_R2_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export RCLONE_CONFIG_R2_REGION=auto
+          export RCLONE_CONFIG_R2_ENDPOINT="${R2_S3_ENDPOINT}"
+          export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+          export RCLONE_CONFIG_R2_CHUNK_SIZE=64M
+
+          # Fixed keys intentionally overwrite the previous release artifacts.
+          rclone copyto "release-assets/Talksify.dmg" \
+            "r2:${R2_BUCKET}/Talksify.dmg" --ignore-times --progress
+          rclone copyto "release-assets/Talksify.tar.gz" \
+            "r2:${R2_BUCKET}/Talksify.tar.gz" --ignore-times --progress
 
       - name: Publish GitHub Release
         if: ${{ !inputs.dry_run }}
@@ -301,10 +343,7 @@ jobs:
           name: Talksify ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
-            release-assets/Talksify.dmg
-            release-assets/Talksify_${{ steps.meta.outputs.version }}_aarch64.dmg
-            release-assets/Talksify_${{ steps.meta.outputs.version }}_aarch64.app.tar.gz
-            release-assets/Talksify_${{ steps.meta.outputs.version }}_aarch64.app.tar.gz.sig
+            release-assets/Talksify.tar.gz.sig
             release-assets/latest.json
             release-assets/SHA256SUMS.txt
 
@@ -328,8 +367,6 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           cp src-tauri/icons/128x128@2x.png site/icon.png
-          DMG_URL="https://github.com/${REPO}/releases/download/${TAG}/Talksify.dmg"
-          sed -i "s|https://github.com/dejang/talksify/releases/latest/download/Talksify.dmg|${DMG_URL}|g" site/index.html
           sed -i "s|https://github.com/dejang/talksify|https://github.com/${REPO}|g" site/index.html
           sed -i "s|>v0.1.0<|>${TAG}<|g" site/index.html
 

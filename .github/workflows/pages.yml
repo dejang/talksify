@@ -39,8 +39,6 @@ jobs:
         run: |
           TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v$(node -p "require('./package.json').version")")
           cp src-tauri/icons/128x128@2x.png site/icon.png
-          DMG_URL="https://github.com/${REPO}/releases/download/${TAG}/Talksify.dmg"
-          sed -i "s|https://github.com/dejang/talksify/releases/latest/download/Talksify.dmg|${DMG_URL}|g" site/index.html
           sed -i "s|https://github.com/dejang/talksify|https://github.com/${REPO}|g" site/index.html
           sed -i "s|>v0.1.0<|>${TAG}<|g" site/index.html
 
