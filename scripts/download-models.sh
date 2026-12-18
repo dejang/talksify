@@ -27,24 +27,26 @@ trap cleanup_llm_tmp EXIT
 trap 'cleanup_llm_tmp; exit 130' INT
 trap 'cleanup_llm_tmp; exit 143' TERM
 
-# Nvidia Parakeet TDT 0.6B v3, 25 European languages (int8, ~490MB). The decoder size check
-# replaces an older v2 model.
-STT_NAME="sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-STT_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$STT_NAME.tar.bz2"
-STT_DECODER="$MODELS_DIR/stt/decoder.int8.onnx"
-STT_DECODER_SIZE=11845275
-if [ ! -f "$STT_DECODER" ] || [ "$(wc -c < "$STT_DECODER" | tr -d ' ')" != "$STT_DECODER_SIZE" ]; then
-  echo "Downloading Parakeet STT model..."
-  TMP=$(mktemp -d)
-  curl -L -o "$TMP/stt.tar.bz2" "$STT_URL"
-  tar xjf "$TMP/stt.tar.bz2" -C "$TMP"
-  SRC="$TMP/$STT_NAME"
-  cp "$SRC/encoder.int8.onnx" "$MODELS_DIR/stt/encoder.int8.onnx"
-  cp "$SRC/decoder.int8.onnx" "$MODELS_DIR/stt/decoder.int8.onnx"
-  cp "$SRC/joiner.int8.onnx" "$MODELS_DIR/stt/joiner.int8.onnx"
-  cp "$SRC/tokens.txt" "$MODELS_DIR/stt/tokens.txt"
-  rm -rf "$TMP"
-  echo "Parakeet model ready."
+STT_REPO="https://huggingface.co/sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8/resolve/547f4f99834883cb3ce964a83d538ea476f5ccfb"
+STT_FILES=("encoder.onnx" "encoder.onnx.data" "decoder.onnx" "decoder.onnx.data" "tokens.txt")
+if [ -f "$MODELS_DIR/stt/joiner.int8.onnx" ]; then
+  rm -f "$MODELS_DIR/stt/encoder.int8.onnx" "$MODELS_DIR/stt/decoder.int8.onnx" "$MODELS_DIR/stt/joiner.int8.onnx" "$MODELS_DIR/stt/tokens.txt"
+fi
+STT_DOWNLOADED=0
+for file in "${STT_FILES[@]}"; do
+  target="$MODELS_DIR/stt/$file"
+  if [ ! -f "$target" ]; then
+    echo "Downloading Cohere Transcribe STT file: $file..."
+    LLM_TMP="$(mktemp "$MODELS_DIR/stt/$file.tmp.XXXXXX")"
+    curl -fL -o "$LLM_TMP" "$STT_REPO/$file"
+    chmod 644 "$LLM_TMP"
+    mv -f "$LLM_TMP" "$target"
+    LLM_TMP=""
+    STT_DOWNLOADED=1
+  fi
+done
+if [ "$STT_DOWNLOADED" -eq 1 ]; then
+  echo "Cohere Transcribe model ready."
 else
   echo "STT model already present."
 fi

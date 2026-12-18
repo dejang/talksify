@@ -8,6 +8,7 @@ src-tauri/gen
 
 # ML model files (download via scripts/download-models.sh)
 src-tauri/models/stt/*.onnx
+src-tauri/models/stt/*.onnx.data
 src-tauri/models/qwen-0.6b/*.gguf
 src-tauri/models/vad/*.onnx
 

@@ -71,7 +71,6 @@ pub struct Transcriber<A: AudioSource = AudioDevice> {
     cleaner: TextCleaner,
     make_source: Arc<dyn Fn() -> A + Send + Sync>,
     stt_rate: u32,
-    level_meter: LevelMeter,
     on_level: Arc<dyn Fn(f32) + Send + Sync>,
 }
 
@@ -145,7 +144,6 @@ impl<A: AudioSource + 'static> Transcriber<A> {
             cleaner,
             make_source: Arc::new(make_source),
             stt_rate,
-            level_meter: LevelMeter::new(stt_rate as usize / 20, -55.0, 45.0),
             on_level,
         })
     }
@@ -165,7 +163,6 @@ impl<A: AudioSource + 'static> Transcriber<A> {
         let is_recording = Arc::clone(&self.is_recording);
         let make_source = Arc::clone(&self.make_source);
         let stt_rate = self.stt_rate;
-        let mut meter = self.level_meter.clone();
         let on_level = Arc::clone(&self.on_level);
 
         let handle = Builder::new()
@@ -190,6 +187,7 @@ impl<A: AudioSource + 'static> Transcriber<A> {
                     ))));
                     return;
                 };
+                let mut meter = LevelMeter::new(format, -55.0, 45.0);
                 let (mut audio_tx, audio_rx) = RingBuffer::new(stt_rate as usize * 10);
                 is_recording.store(true, Ordering::Relaxed);
                 let _ = ready.send(Ok(audio_rx));
@@ -219,10 +217,10 @@ impl<A: AudioSource + 'static> Transcriber<A> {
                     if let Some(recording) = &mut rec {
                         recording.write(samples);
                     }
-                    let audio = processor.process(samples);
-                    if !draining && let Some(level) = meter.push(audio) {
+                    if !draining && let Some(level) = meter.push(samples) {
                         on_level(level);
                     }
+                    let audio = processor.process(samples);
                     if last_log.elapsed().as_secs() >= 2 {
                         log::info!("[audio] {total_samples} samples captured");
                         last_log = std::time::Instant::now();

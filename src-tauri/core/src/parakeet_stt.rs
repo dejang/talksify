@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use sherpa_onnx::{
-    OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
-    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+    OfflineCohereTranscribeModelConfig, OfflineModelConfig, OfflineRecognizer,
+    OfflineRecognizerConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 
 use crate::stt::Stt;
@@ -26,14 +26,13 @@ pub(crate) struct ParakeetStt {
 impl ParakeetStt {
     pub(crate) fn new(model_dir: &std::path::Path) -> Option<Self> {
         let stt_dir = model_dir.join("stt");
-        let encoder = stt_dir.join("encoder.int8.onnx");
-        let decoder = stt_dir.join("decoder.int8.onnx");
-        let joiner = stt_dir.join("joiner.int8.onnx");
+        let encoder = stt_dir.join("encoder.onnx");
+        let decoder = stt_dir.join("decoder.onnx");
         let tokens = stt_dir.join("tokens.txt");
         let vad_model = model_dir.join("vad").join("silero_vad.onnx");
 
-        if !encoder.exists() || !tokens.exists() {
-            log::error!("parakeet model not found in {}", stt_dir.display());
+        if !encoder.exists() || !decoder.exists() || !tokens.exists() {
+            log::error!("cohere transcribe model not found in {}", stt_dir.display());
             return None;
         }
         if !vad_model.exists() {
@@ -43,10 +42,12 @@ impl ParakeetStt {
 
         let start = std::time::Instant::now();
         let model_config = OfflineModelConfig {
-            transducer: OfflineTransducerModelConfig {
+            cohere_transcribe: OfflineCohereTranscribeModelConfig {
                 encoder: Some(encoder.to_string_lossy().to_string()),
                 decoder: Some(decoder.to_string_lossy().to_string()),
-                joiner: Some(joiner.to_string_lossy().to_string()),
+                language: Some("en".to_string()),
+                use_punct: true,
+                use_itn: true,
             },
             tokens: Some(tokens.to_string_lossy().to_string()),
             num_threads: 4,
@@ -62,7 +63,7 @@ impl ParakeetStt {
 
         let recognizer = OfflineRecognizer::create(&config)?;
         log::info!(
-            "parakeet loaded from {} in {:?}",
+            "cohere transcribe loaded from {} in {:?}",
             stt_dir.display(),
             start.elapsed()
         );
