@@ -187,7 +187,11 @@ impl<A: AudioSource + 'static> Transcriber<A> {
                     ))));
                     return;
                 };
-                let mut meter = LevelMeter::new(format, -55.0, 45.0);
+                let mut meter = LevelMeter::new(
+                    format.sample_rate as usize * usize::from(format.channels) / 20,
+                    -55.0,
+                    45.0,
+                );
                 let (mut audio_tx, audio_rx) = RingBuffer::new(stt_rate as usize * 10);
                 is_recording.store(true, Ordering::Relaxed);
                 let _ = ready.send(Ok(audio_rx));
